@@ -481,7 +481,8 @@ def update_lock(
         else:
             new_ref, new_commit = latest_tag(url, ref, commit, mode == "prerelease")
 
-        changed = (new_ref, new_commit) != (ref, commit)
+        version_changed = (new_ref, new_commit) != (ref, commit)
+        changed = version_changed or len(fields) != 6
         if changed:
             lines[index] = f"{name} {url} {mode} {new_ref} {new_commit} {package_mode}"
             changes += 1
@@ -492,7 +493,7 @@ def update_lock(
                 # Display metadata must not prevent source resolution or builds.
                 version = None
             display_rows.append((
-                name, "update" if changed else "current", mode, package_mode, new_ref,
+                name, "update" if version_changed else "current", mode, package_mode, new_ref,
                 new_commit[:12], version or "—",
             ))
         if resolved_entries is not None:
