@@ -246,14 +246,51 @@ if grep -q '^luci-app-bandix-plus ' "$resolved_sources" \
     die 'luci-app-bandix-plus requires the third-party bandix-plus package to be enabled'
 fi
 
+# sing-box can use either the verified official OpenWrt APK or the SDK recipe.
+prebuilt_sing_box=false
+prebuilt_smartdns=false
+if grep -q '^smartdns ' "$resolved_sources"; then
+    read -r _ smartdns_url smartdns_mode smartdns_ref _ smartdns_package_mode < <(grep '^smartdns ' "$resolved_sources")
+    if [[ "$smartdns_package_mode" == 'prebuilt' ]]; then
+        [[ "$smartdns_url" == 'https://github.com/pymumu/smartdns.git' \
+            && ( "$smartdns_mode" == 'release' || "$smartdns_mode" == 'prerelease' ) ]] \
+            || die 'Official SmartDNS APK requires the pymumu release or prerelease source'
+        printf 'Checking official SmartDNS OpenWrt APK (%s)...\n' "$smartdns_ref"
+        python3 "$project_root/scripts/prepare-smartdns-release-apk.py" \
+            "$smartdns_ref" "$cache_root/prebuilt/smartdns" \
+            "$work_root/custom-repository" \
+            "$imagebuilder_dir/staging_dir/host/bin/apk" \
+            || die 'Official SmartDNS OpenWrt APK is unavailable or invalid'
+        prebuilt_smartdns=true
+    fi
+fi
+if grep -q '^sing-box ' "$resolved_sources"; then
+    read -r _ sing_box_url sing_box_mode sing_box_ref _ sing_box_package_mode < <(grep '^sing-box ' "$resolved_sources")
+    if [[ "$sing_box_package_mode" == 'prebuilt' ]]; then
+        [[ "$sing_box_url" == 'https://github.com/SagerNet/sing-box.git' \
+            && ( "$sing_box_mode" == 'release' || "$sing_box_mode" == 'prerelease' ) ]] \
+            || die 'Official sing-box APK requires the SagerNet release or prerelease source'
+        printf 'Checking official sing-box OpenWrt APK (%s)...\n' "$sing_box_ref"
+        python3 "$project_root/scripts/prepare-sing-box-release-apk.py" \
+            "$sing_box_ref" "$cache_root/prebuilt/sing-box" \
+            "$work_root/custom-repository" \
+            "$imagebuilder_dir/staging_dir/host/bin/apk" \
+            || die 'Official sing-box OpenWrt APK is unavailable or invalid'
+        prebuilt_sing_box=true
+    fi
+fi
+
 if [[ ! -f "$sdk_dir/.custom-feeds-ready" ]]; then
     feeds_log="$work_root/sdk-feeds.log"
+    printf 'Preparing SDK feeds (first run may take several minutes; log: %s)...\n' "$feeds_log"
     if ! (
         cd "$sdk_dir"
+        printf 'Updating SDK feeds...\n'
         ./scripts/feeds update -a
         # Install only definitions needed to package the selected custom apps.
         # ImageBuilder obtains all remaining official packages from OpenWrt's
         # signed repositories, so installing every SDK feed is unnecessary.
+        printf 'Installing selected SDK package definitions...\n'
         ./scripts/feeds install \
             luci luci-compat luci-lib-jsonc zoneinfo-all conntrack iw
         touch .custom-feeds-ready
@@ -262,6 +299,25 @@ if [[ ! -f "$sdk_dir/.custom-feeds-ready" ]]; then
         die "SDK feeds preparation failed; full log: $feeds_log"
     fi
     printf 'SDK feeds prepared.\n'
+fi
+
+if [[ "$prebuilt_sing_box" != 'true' ]] && grep -q '^sing-box ' "$resolved_sources"; then
+    go_values="$sdk_dir/feeds/packages/lang/golang/golang-values.mk"
+    [[ -f "$go_values" ]] || die "SDK packages feed has no Go version selection: $go_values"
+    go_version="$(sed -n 's/^GO_DEFAULT_VERSION:=//p' "$go_values" | head -n 1)"
+    [[ "$go_version" =~ ^[0-9]+\.[0-9]+$ ]] || die "Invalid SDK default Go version: $go_version"
+    if [[ ! -L "$sdk_dir/package/feeds/packages/golang" \
+        || ! -L "$sdk_dir/package/feeds/packages/golang$go_version" ]]; then
+        feeds_log="$work_root/sdk-feeds.log"
+        if ! (
+            cd "$sdk_dir"
+            ./scripts/feeds install golang "golang$go_version"
+        ) >> "$feeds_log" 2>&1; then
+            tail -n 120 "$feeds_log" >&2 || true
+            die "Installing Go SDK feed definitions failed; full log: $feeds_log"
+        fi
+        printf 'Go SDK feed definitions installed.\n'
+    fi
 fi
 
 # The 25.12 SDK already carries curl in its base_root feed. Older reusable
@@ -285,10 +341,18 @@ run_logged 'Preparing LuCI host tools' "$package_log" \
 export PATH="$sdk_dir/staging_dir/host/bin:$PATH"
 
 custom_packages=()
-while read -r name url mode ref commit extra; do
+selected_packages=()
+while read -r name url mode ref commit package_mode extra; do
     [[ -z "${name:-}" ]] && continue
-    [[ -z "${extra:-}" && ( "$mode" == 'release' || "$mode" == 'repository' ) && "$commit" =~ ^[0-9a-f]{40}$ ]] \
+    [[ -z "${extra:-}" && ( "$mode" == 'release' || "$mode" == 'prerelease' || "$mode" == 'repository' ) \
+        && "$commit" =~ ^[0-9a-f]{40}$ \
+        && ( "$package_mode" == 'build' || "$package_mode" == 'prebuilt' ) ]] \
         || die "Invalid resolved source: $name"
+    selected_packages+=("$name")
+    if [[ "$name" == 'sing-box' && "$prebuilt_sing_box" == 'true' \
+        || "$name" == 'smartdns' && "$prebuilt_smartdns" == 'true' ]]; then
+        continue
+    fi
     source_dir="$work_root/sources/$name"
     git init --quiet "$source_dir"
     git -C "$source_dir" remote add origin "$url"
@@ -303,14 +367,8 @@ while read -r name url mode ref commit extra; do
             || die "Refusing to remove unexpected package link: $official_link"
         unlink "$official_link"
     done < <(find "$sdk_dir/package/feeds" -type l -name "$name" -print 2>/dev/null || true)
-    if [[ "$url" == 'https://github.com/pymumu/smartdns.git' \
-        && ( "$name" == 'smartdns' || "$name" == 'luci-app-smartdns' ) ]]; then
-        bash "$project_root/scripts/prepare-smartdns-packages.sh" \
-            "$name" "$source_dir" "$package_dir" "$commit" "$luci_language"
-    else
-        cp -a "$source_dir" "$package_dir"
-        rm -rf -- "$package_dir/.git"
-    fi
+    bash "$project_root/scripts/prepare-third-party-package.sh" \
+        "$name" "$url" "$source_dir" "$package_dir" "$ref" "$commit" "$luci_language"
     custom_packages+=("$name")
 done < "$resolved_sources"
 
@@ -381,14 +439,27 @@ if ((${#custom_packages[@]} > 0)); then
                 make -C "$sdk_dir" "$relative_package_dir/clean"
             run_logged "Packaging $name" "$package_log" \
                 make -C "$sdk_dir" -j"$jobs" V=sc "$relative_package_dir/compile"
+        elif [[ "$name" == 'sing-box' ]]; then
+            run_logged 'Preparing sing-box Go host tools' "$package_log" \
+                make -C "$sdk_dir" -j"$jobs" package/feeds/packages/golang/host/compile
+            run_logged "Cleaning $name" "$package_log" \
+                make -C "$sdk_dir/$relative_package_dir" TOPDIR="$sdk_dir" clean
+            run_logged "Packaging $name" "$package_log" \
+                make -C "$sdk_dir/$relative_package_dir" TOPDIR="$sdk_dir" -j"$jobs" V=sc compile
         elif [[ "$name" == 'luci-app-smartdns' ]]; then
             # The custom LuCI recipe has no usable top-level clean target, but
             # it must compile through the SDK top level so its dependency on
             # the custom SmartDNS core and its translation packages resolve.
             run_logged "Cleaning $name" "$package_log" \
                 make -C "$sdk_dir/$relative_package_dir" TOPDIR="$sdk_dir" clean
-            run_logged "Packaging $name" "$package_log" \
-                make -C "$sdk_dir" -j"$jobs" V=sc "$relative_package_dir/compile"
+            if [[ "$prebuilt_smartdns" == 'true' ]]; then
+                # Package LuCI without asking the SDK to compile its SmartDNS dependency.
+                run_logged "Packaging $name" "$package_log" \
+                    make -C "$sdk_dir/$relative_package_dir" TOPDIR="$sdk_dir" -j"$jobs" V=sc compile
+            else
+                run_logged "Packaging $name" "$package_log" \
+                    make -C "$sdk_dir" -j"$jobs" V=sc "$relative_package_dir/compile"
+            fi
         else
             run_logged "Cleaning $name" "$package_log" \
                 make -C "$sdk_dir/$relative_package_dir" TOPDIR="$sdk_dir" clean
@@ -408,11 +479,19 @@ fi
 
 declare -A custom_repository_package_names=()
 custom_translations=()
-for name in "${custom_packages[@]}"; do
+for name in "${selected_packages[@]}"; do
     matches=()
-    while IFS= read -r apk; do matches+=("$apk"); done < <(find "$sdk_dir/bin/packages" -type f -name "$name-*.apk" -print)
-    ((${#matches[@]} > 0)) || die "SDK did not produce $name APK"
-    cp -a "${matches[@]}" "$work_root/custom-repository/"
+    if [[ "$name" == 'sing-box' && "$prebuilt_sing_box" == 'true' \
+        || "$name" == 'smartdns' && "$prebuilt_smartdns" == 'true' ]]; then
+        while IFS= read -r apk; do matches+=("$apk"); done < <(find "$work_root/custom-repository" -maxdepth 1 -type f -name "$name-*.apk" -print)
+    else
+        while IFS= read -r apk; do matches+=("$apk"); done < <(find "$sdk_dir/bin/packages" -type f -name "$name-*.apk" -print)
+    fi
+    ((${#matches[@]} > 0)) || die "No verified APK available for $name"
+    if [[ "$name" != 'sing-box' || "$prebuilt_sing_box" != 'true' ]] \
+        && [[ "$name" != 'smartdns' || "$prebuilt_smartdns" != 'true' ]]; then
+        cp -a "${matches[@]}" "$work_root/custom-repository/"
+    fi
     custom_repository_package_names["$name"]=1
     # Always pin third-party packages to the local repository, even when the
     # official repositories publish an equal or newer same-named package.
@@ -479,7 +558,7 @@ if [[ "$include_first_boot" == 'true' ]]; then
 fi
 
 printf 'Official image source: %s (%s)\n' "$base_url" "$official_revision"
-printf 'Third-party sources: %s package(s), latest stable refs resolved\n' "${#custom_packages[@]}"
+printf 'Third-party sources: %s package(s), latest stable refs resolved\n' "${#selected_packages[@]}"
 printf 'Image packages: %s\n' "${image_packages[*]}"
 if [[ "$prepare_only" == 'true' ]]; then
     printf 'SDK and ImageBuilder preparation completed.\n'

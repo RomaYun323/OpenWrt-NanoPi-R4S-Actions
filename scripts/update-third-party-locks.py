@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
+import functools
 import json
 import re
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -60,6 +63,73 @@ def github_api(path: str) -> object:
         raise RuntimeError(f"GitHub API request failed ({error.code}): {path} {detail}") from error
     except urllib.error.URLError as error:
         raise RuntimeError(f"GitHub API request failed: {path} {error.reason}") from error
+
+
+def github_file(url: str, commit: str, path: str) -> str | None:
+    repository = github_repository(url)
+    if repository is None:
+        return None
+    owner, repo = repository
+    request = urllib.request.Request(
+        f"https://raw.githubusercontent.com/{owner}/{repo}/{commit}/{path}",
+        headers={"User-Agent": "OpenWrt-NanoPi-R4S-Builder"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise RuntimeError(f"Cannot read {url} {path}: HTTP {error.code}") from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Cannot read {url} {path}: {error.reason}") from error
+
+
+@functools.lru_cache(maxsize=32)
+def remote_commit_date(url: str, commit: str) -> datetime.datetime:
+    with tempfile.TemporaryDirectory(prefix="openwrt-source-version-") as directory:
+        subprocess.run(["git", "init", "--quiet", directory], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", directory, "fetch", "--quiet", "--depth", "1", url, commit],
+            check=True, capture_output=True,
+        )
+        result = subprocess.run(
+            ["git", "-C", directory, "show", "-s", "--format=%ct", "FETCH_HEAD"],
+            check=True, capture_output=True, text=True,
+        )
+        return datetime.datetime.fromtimestamp(int(result.stdout.strip()), datetime.timezone.utc)
+
+
+def literal_make_value(content: str, key: str) -> str | None:
+    match = re.search(rf"^{re.escape(key)}\s*[:?]?=\s*([^\s#]+)", content, re.M)
+    if not match or "$" in match.group(1):
+        return None
+    return match.group(1)
+
+
+def apk_version(name: str, url: str, ref: str, commit: str, package_mode: str = "build") -> str | None:
+    if name == "smartdns" and package_mode == "prebuilt":
+        return None  # Upstream asset versions are assigned after the source tag is cut.
+    if name in {"smartdns", "luci-app-smartdns"} and github_repository(url) == ("pymumu", "smartdns"):
+        date = remote_commit_date(url, commit)
+        return f"1.{date:%Y.%m.%d}-r1"
+    if name == "sing-box" and github_repository(url) == ("SagerNet", "sing-box"):
+        match = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)[.-]?[0-9]+)?)", ref)
+        return f"{match.group(1)}-r{'0' if package_mode == 'prebuilt' else '1'}" if match else None
+
+    candidates = ("Makefile", f"{name}/Makefile", f"openwrt-{name}/Makefile")
+    for path in candidates:
+        content = github_file(url, commit, path)
+        if content is None or "include $(TOPDIR)/rules.mk" not in content:
+            continue
+        version = literal_make_value(content, "PKG_VERSION")
+        if version is None:
+            continue
+        release = literal_make_value(content, "PKG_RELEASE")
+        if release is None and "luci.mk" in content:
+            release = "1"
+        return f"{version}-r{release}" if release else version
+    return None
 
 
 def github_ref_commit(url: str, ref_path: str) -> str | None:
@@ -132,6 +202,14 @@ def release_key(match: re.Match[str]) -> tuple[int, int, int, int, int] | None:
     return (*version_key(match.group(2)), revision)
 
 
+def prerelease_key(match: re.Match[str]) -> tuple[int, int, int, int, int, int] | None:
+    suffix = re.fullmatch(r"-(alpha|beta|rc)[.-]?([0-9]+)", match.group(3), re.IGNORECASE)
+    if suffix is None:
+        return None
+    stage = {"alpha": 0, "beta": 1, "rc": 2}[suffix.group(1).lower()]
+    return (*version_key(match.group(2)), stage, int(suffix.group(2)))
+
+
 def remote_branch_commit(url: str, ref: str) -> str:
     branch_ref = f"refs/heads/{ref}"
     try:
@@ -163,7 +241,7 @@ def remote_default_branch(url: str) -> str:
     raise RuntimeError(f"Unable to determine default branch from {url}")
 
 
-def latest_release(url: str) -> tuple[str, str]:
+def latest_release(url: str, prerelease: bool = False) -> tuple[str, str]:
     tag_commits: dict[str, str] = {}
     peeled_commits: dict[str, str] = {}
     try:
@@ -185,17 +263,17 @@ def latest_release(url: str) -> tuple[str, str]:
             raise
         tag_commits = github_commits
 
-    candidates: list[tuple[tuple[int, int, int, int, int], str, str]] = []
+    candidates: list[tuple[tuple[int, ...], str, str]] = []
     for tag_name, tag_commit in tag_commits.items():
         match = TAG_PATTERN.fullmatch(tag_name)
         if not match:
             continue
-        key = release_key(match)
+        key = prerelease_key(match) if prerelease else release_key(match)
         if key is None:
             continue
         candidates.append((key, tag_name, peeled_commits.get(tag_name, tag_commit)))
     if not candidates:
-        raise RuntimeError(f"No numeric release tags found for {url}")
+        raise RuntimeError(f"No {'pre-release' if prerelease else 'stable release'} tags found for {url}")
     _, ref, commit = max(candidates, key=lambda item: (item[0], item[1]))
     return ref, commit
 
@@ -203,16 +281,22 @@ def latest_release(url: str) -> tuple[str, str]:
 def add_source(lock_path: Path, name: str, url: str, mode: str, ref: str | None) -> None:
     if not re.fullmatch(r"[a-z0-9][a-z0-9+_.-]*", name):
         raise RuntimeError(f"Invalid package name: {name}")
-    if mode not in {"release", "repository"}:
-        raise RuntimeError("Source mode must be release or repository")
-    if mode == "release":
-        resolved_ref, commit = latest_release(url)
+    if mode not in {"release", "prerelease", "repository"}:
+        raise RuntimeError("Source mode must be release, prerelease or repository")
+    if mode in {"release", "prerelease"}:
+        resolved_ref, commit = latest_release(url, mode == "prerelease")
     else:
         resolved_ref = ref or remote_default_branch(url)
         commit = remote_branch_commit(url, resolved_ref)
 
     lines = lock_path.read_text(encoding="utf-8").splitlines() if lock_path.exists() else []
-    entry = f"{name} {url} {mode} {resolved_ref} {commit}"
+    package_mode = "build"
+    for raw_line in lines:
+        fields = raw_line.strip().split()
+        if fields and fields[0] == name and len(fields) == 6:
+            package_mode = fields[5]
+            break
+    entry = f"{name} {url} {mode} {resolved_ref} {commit} {package_mode}"
     replaced = False
     for index, raw_line in enumerate(lines):
         fields = raw_line.strip().split()
@@ -259,7 +343,7 @@ def sync_sources(lock_path: Path, encoded_sources: str) -> None:
     if not isinstance(payload, list):
         raise RuntimeError("Third-party source data must be a list")
 
-    lines = ["# name repository source-mode ref commit"]
+    lines = ["# name repository source-mode ref commit package-mode"]
     names: set[str] = set()
     for item in payload:
         if not isinstance(item, dict):
@@ -267,34 +351,44 @@ def sync_sources(lock_path: Path, encoded_sources: str) -> None:
         name = item.get("Name")
         url = item.get("Url")
         mode = item.get("Mode")
+        package_mode = item.get("PackageMode") or "build"
         ref = item.get("Ref") or None
         if not isinstance(name, str) or not isinstance(url, str) or not isinstance(mode, str):
             raise RuntimeError("Invalid third-party source entry fields")
+        if package_mode not in {"build", "prebuilt"}:
+            raise RuntimeError(f"Invalid package mode for {name}: {package_mode}")
+        if package_mode == "prebuilt" and not (
+            mode in {"release", "prerelease"} and (
+                (name == "sing-box" and url == "https://github.com/SagerNet/sing-box.git") or
+                (name == "smartdns" and url == "https://github.com/pymumu/smartdns.git")
+            )
+        ):
+            raise RuntimeError("Official prebuilt APK is supported only for sing-box or smartdns release sources")
         if name in names:
             raise RuntimeError(f"Duplicate package name: {name}")
         names.add(name)
-        if mode == "release":
-            resolved_ref, commit = latest_release(url)
+        if mode in {"release", "prerelease"}:
+            resolved_ref, commit = latest_release(url, mode == "prerelease")
         elif mode == "repository":
             resolved_ref = ref or remote_default_branch(url)
             commit = remote_branch_commit(url, resolved_ref)
         else:
             raise RuntimeError(f"Invalid source mode: {mode}")
-        lines.append(f"{name} {url} {mode} {resolved_ref} {commit}")
+        lines.append(f"{name} {url} {mode} {resolved_ref} {commit} {package_mode}")
         print(f"Resolved: {name} ({mode} {resolved_ref} {commit[:12]})")
 
     lock_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"Wrote {len(payload)} third-party source(s)")
 
 
-def latest_tag(url: str, current_ref: str, locked_commit: str) -> tuple[str, str]:
+def latest_tag(url: str, current_ref: str, locked_commit: str, prerelease: bool = False) -> tuple[str, str]:
     match = TAG_PATTERN.fullmatch(current_ref)
     if not match:
         raise RuntimeError(f"Unsupported version tag format: {current_ref}")
     prefix = match.group(1)
-    current_key = release_key(match)
+    current_key = prerelease_key(match) if prerelease else release_key(match)
     if current_key is None:
-        raise RuntimeError(f"Pre-release tags are not supported in release mode: {current_ref}")
+        raise RuntimeError(f"Tag does not match source mode: {current_ref}")
 
     try:
         tag_commits: dict[str, str] = {}
@@ -324,12 +418,12 @@ def latest_tag(url: str, current_ref: str, locked_commit: str) -> tuple[str, str
     if remote_current != locked_commit:
         raise RuntimeError(f"Current tag was rewritten: {current_ref} ({url})")
 
-    candidates: list[tuple[tuple[int, int, int, int, int], str, str]] = []
+    candidates: list[tuple[tuple[int, ...], str, str]] = []
     for tag_name, tag_commit in tag_commits.items():
         candidate = TAG_PATTERN.fullmatch(tag_name)
         if not candidate or candidate.group(1) != prefix:
             continue
-        key = release_key(candidate)
+        key = prerelease_key(candidate) if prerelease else release_key(candidate)
         if key is None:
             continue
         commit = peeled_commits.get(tag_name, tag_commit)
@@ -344,7 +438,11 @@ def latest_tag(url: str, current_ref: str, locked_commit: str) -> tuple[str, str
 
 
 def update_lock(
-    path: Path, check_only: bool, resolved_entries: list[str] | None = None
+    path: Path,
+    check_only: bool,
+    resolved_entries: list[str] | None = None,
+    display_rows: list[tuple[str, ...]] | None = None,
+    enabled: set[str] | None = None,
 ) -> int:
     lines = path.read_text(encoding="utf-8").splitlines()
     changes = 0
@@ -353,35 +451,69 @@ def update_lock(
         if not stripped or stripped.startswith("#"):
             continue
         fields = stripped.split()
-        if len(fields) not in {4, 5}:
+        if len(fields) not in {4, 5, 6}:
             raise RuntimeError(f"Invalid lock entry: {path}:{index + 1}")
         if len(fields) == 4:
             name, url, ref, commit = fields
             mode = "release" if TAG_PATTERN.fullmatch(ref) else "repository"
-        else:
+            package_mode = "build"
+        elif len(fields) == 5:
             name, url, mode, ref, commit = fields
-        if mode not in {"release", "repository"}:
+            package_mode = "build"
+        else:
+            name, url, mode, ref, commit, package_mode = fields
+        if mode not in {"release", "prerelease", "repository"}:
             raise RuntimeError(f"Invalid source mode: {path}:{index + 1}")
+        if package_mode not in {"build", "prebuilt"}:
+            raise RuntimeError(f"Invalid package mode: {path}:{index + 1}")
+        if package_mode == "prebuilt" and not (
+            mode in {"release", "prerelease"} and (
+                (name == "sing-box" and url == "https://github.com/SagerNet/sing-box.git") or
+                (name == "smartdns" and url == "https://github.com/pymumu/smartdns.git")
+            )
+        ):
+            raise RuntimeError(f"Unsupported prebuilt source: {path}:{index + 1}")
         if not SHA_PATTERN.fullmatch(commit):
             raise RuntimeError(f"Invalid commit: {path}:{index + 1}")
 
         if mode == "repository":
             new_ref, new_commit = ref, remote_branch_commit(url, ref)
         else:
-            new_ref, new_commit = latest_tag(url, ref, commit)
+            new_ref, new_commit = latest_tag(url, ref, commit, mode == "prerelease")
 
-        if (new_ref, new_commit) == (ref, commit):
-            print(f"{name}: up to date ({mode} {ref} {commit[:12]})")
-        else:
-            print(f"{name}: {mode} {ref} {commit[:12]} -> {new_ref} {new_commit[:12]}")
-            lines[index] = f"{name} {url} {mode} {new_ref} {new_commit}"
+        changed = (new_ref, new_commit) != (ref, commit)
+        if changed:
+            lines[index] = f"{name} {url} {mode} {new_ref} {new_commit} {package_mode}"
             changes += 1
+        if display_rows is not None and (enabled is None or name in enabled):
+            try:
+                version = apk_version(name, url, new_ref, new_commit, package_mode)
+            except (RuntimeError, subprocess.CalledProcessError, ValueError):
+                # Display metadata must not prevent source resolution or builds.
+                version = None
+            display_rows.append((
+                name, "update" if changed else "current", mode, package_mode, new_ref,
+                new_commit[:12], version or "—",
+            ))
         if resolved_entries is not None:
-            resolved_entries.append(f"{name} {url} {mode} {new_ref} {new_commit}")
+            resolved_entries.append(f"{name} {url} {mode} {new_ref} {new_commit} {package_mode}")
 
     if changes and not check_only:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return changes
+
+
+def print_source_table(rows: list[tuple[str, ...]]) -> None:
+    headers = ("Package", "Status", "Source", "Package", "Ref", "Commit", "APK version")
+    widths = [max(len(row[index]) for row in [headers, *rows]) for index in range(len(headers))]
+
+    def format_row(row: tuple[str, ...]) -> str:
+        return "  ".join(value.ljust(width) for value, width in zip(row, widths))
+
+    print(format_row(headers))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print(format_row(row))
 
 
 def lock_files() -> list[Path]:
@@ -440,7 +572,7 @@ def main() -> int:
     parser.add_argument("--sync-sources-base64", help="replace and resolve all sources from encoded JSON")
     parser.add_argument("--name", help="OpenWrt package name for --add-source")
     parser.add_argument("--url", help="Git repository URL for --add-source")
-    parser.add_argument("--mode", choices=("release", "repository"), help="source mode for --add-source")
+    parser.add_argument("--mode", choices=("release", "prerelease", "repository"), help="source mode for --add-source")
     parser.add_argument("--ref", help="branch for repository mode")
     args = parser.parse_args()
 
@@ -462,8 +594,14 @@ def main() -> int:
 
     total = 0
     resolved_entries: list[str] | None = [] if args.resolve_output else None
+    display_rows: list[tuple[str, ...]] = []
+    enabled = enabled_packages(args.packages_file) if args.packages_file else None
+    print("Checking third-party sources...", flush=True)
     for path in lock_files():
-        total += update_lock(path, args.check or bool(args.resolve_output), resolved_entries)
+        total += update_lock(
+            path, args.check or bool(args.resolve_output), resolved_entries,
+            display_rows, enabled,
+        )
     if args.resolve_output:
         assert resolved_entries is not None
         if args.packages_file:
@@ -472,6 +610,7 @@ def main() -> int:
         args.resolve_output.write_text(
             "\n".join(resolved_entries) + "\n", encoding="utf-8", newline="\n"
         )
+    print_source_table(display_rows)
     print(f"Updates found: {total}")
     return 0
 
