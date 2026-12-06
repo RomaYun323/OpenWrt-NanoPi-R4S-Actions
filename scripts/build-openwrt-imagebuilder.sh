@@ -467,16 +467,6 @@ if ((${#custom_apks[@]} > 0)); then
     fi
 fi
 cp -a "$project_root/files/." "$work_root/overlay/"
-aurora_enabled=false
-for name in "${custom_packages[@]}"; do
-    if [[ "$name" == 'luci-theme-aurora' ]]; then
-        aurora_enabled=true
-        break
-    fi
-done
-if [[ "$aurora_enabled" != 'true' ]]; then
-    rm -f -- "$work_root/overlay/etc/apk/keys/eamonxg.pem" "$work_root/overlay/etc/apk/repositories.d/customfeeds.list"
-fi
 rm -f -- "$work_root/overlay/etc/first-boot-settings.conf" "$work_root/overlay/etc/uci-defaults/99-custom"
 if [[ "$include_first_boot" == 'true' ]]; then
     [[ -f "$first_boot_settings" ]] || die "Missing first-boot settings: $first_boot_settings"
