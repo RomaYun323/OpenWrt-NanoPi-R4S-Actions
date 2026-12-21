@@ -583,8 +583,11 @@ if [[ "$luci_language" == 'zh_Hant' ]]; then
     apk_arch="$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\([^"]*\)"$/\1/p' "$imagebuilder_dir/.config")"
     [[ -n "$apk_arch" ]] || die 'Unable to identify the ImageBuilder package architecture'
 
-    while IFS= read -r app_package; do
-        translation="luci-i18n-${app_package#luci-app-}-zh-tw"
+    while IFS= read -r luci_package; do
+        case "$luci_package" in
+            luci-app-*) translation="luci-i18n-${luci_package#luci-app-}-zh-tw" ;;
+            luci-mod-*) translation="luci-i18n-${luci_package#luci-mod-}-zh-tw" ;;
+        esac
         if [[ -n "${custom_repository_package_names[$translation]+x}" ]]; then
             continue
         fi
@@ -601,7 +604,7 @@ if [[ "$luci_language" == 'zh_Hant' ]]; then
         else
             skipped_translations+=("$translation")
         fi
-    done < <(manifest_package_names "$base_manifest_file" | sed -n '/^luci-app-/p')
+    done < <(manifest_package_names "$base_manifest_file" | sed -n '/^luci-\(app\|mod\)-/p')
 
     if ((${#auto_translations[@]} > 0)); then
         image_packages+=("${auto_translations[@]}")
