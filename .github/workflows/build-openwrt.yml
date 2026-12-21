@@ -14,7 +14,7 @@ on:
       release_version:
         description: Release 版本（Snapshot 會忽略）
         required: true
-        default: 25.12.6
+        default: 25.12.7
         type: string
       luci_language:
         description: LuCI 介面語言（繁中／English）
@@ -47,7 +47,7 @@ on:
       include_arwi:
         description: 加入 Arwi Dashboard
         required: true
-        default: true
+        default: false
         type: boolean
       include_bandix:
         description: 加入 Bandix backend 與 LuCI 介面
