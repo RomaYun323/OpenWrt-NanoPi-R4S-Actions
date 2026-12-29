@@ -14,7 +14,7 @@ on:
       release_version:
         description: Release 版本（Snapshot 會忽略）
         required: true
-        default: 25.12.6
+        default: 25.12.7
         type: string
       luci_language:
         description: LuCI 介面語言（繁中／English）
