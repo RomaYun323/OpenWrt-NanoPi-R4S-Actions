@@ -23,8 +23,8 @@ def fetch(url: str) -> bytes:
 
 
 def release_asset(ref: str) -> tuple[str, str]:
-    page = html.unescape(fetch(f"https://github.com/pymumu/smartdns/releases/expanded_assets/{ref}").decode())
-    pattern = rf'href="/pymumu/smartdns/releases/download/{re.escape(ref)}/(smartdns\.[^"/]+\.aarch64-openwrt-all\.apk)"'
+    page = html.unescape(fetch(f"https://github.com/smartdns/smartdns/releases/expanded_assets/{ref}").decode())
+    pattern = rf'href="/smartdns/smartdns/releases/download/{re.escape(ref)}/(smartdns\.[^"/]+\.aarch64-openwrt-all\.apk)"'
     matches = list(re.finditer(pattern, page))
     if len(matches) != 1:
         raise RuntimeError(f"Expected one official aarch64 OpenWrt APK for {ref}; found {len(matches)}")
@@ -81,7 +81,7 @@ def main() -> None:
         digest = hashlib.sha256()
         try:
             with urllib.request.urlopen(urllib.request.Request(
-                f"https://github.com/pymumu/smartdns/releases/download/{args.ref}/{filename}",
+                f"https://github.com/smartdns/smartdns/releases/download/{args.ref}/{filename}",
                 headers={"User-Agent": "OpenWrt-NanoPi-R4S-Builder"}), timeout=120) as response, partial.open("wb") as output:
                 while chunk := response.read(1024 * 1024):
                     output.write(chunk)
