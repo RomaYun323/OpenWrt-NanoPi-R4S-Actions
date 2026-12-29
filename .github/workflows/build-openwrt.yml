@@ -47,7 +47,7 @@ on:
       include_arwi:
         description: 加入 Arwi Dashboard
         required: true
-        default: true
+        default: false
         type: boolean
       include_bandix:
         description: 加入 Bandix backend 與 LuCI 介面
